@@ -68,6 +68,7 @@ function renderStatus(status) {
   if (!$("compare-dialog").open) $("comparison-model-label").textContent = status.comparison_label ? "WITHOUT CORRECTION CONTEXT" : "ORIGINAL MODEL";
   $("knowledge-context-description").textContent = status.retrieval?.method === "all_approved_facts_learned_applicability" ? "All active approved facts are supplied to the trained reasoner, up to 20 records. New corrections update external memory; model weights remain unchanged." : "Corrections are supplied to the model when retrieved. They do not rewrite the base model’s weights.";
   if (status.retrieval?.method === "two_stage_lexical_approved_memory") $("knowledge-context-description").textContent = "Up to four approved facts are selected from a library of at most 200 using two-stage question-only retrieval. New corrections update external memory; model weights remain unchanged.";
+  if (status.retrieval?.method === "local_question_anchored_iterative_memory") $("knowledge-context-description").textContent = "Question overlap selects the initial facts. Answer text leads to related facts, up to four in total. Corrections update approved memory while model weights stay fixed.";
   $("model-status").textContent = ready ? "Model ready" : failed ? "Model unavailable" : "Model loading";
   document.querySelectorAll(".model-pill .status-dot, #sidebar-status-dot").forEach(dot => { dot.className = "status-dot " + (ready ? "ready" : failed ? "failed" : ""); });
   const images = model.supports_images === true;
@@ -207,7 +208,13 @@ function renderMessages() {
       heading.append(element("strong", "", "Verity"));
       const used = evidenceRows(message.evidence).length > 0;
       const clarification = message.evidence?.generation_kind === "deterministic_clarification";
-      heading.append(element("span", "message-mode", clarification ? "Scope clarification · rule-based" : message.mode === "original" ? (message.evidence?.method === "without_correction_context" ? "Without correction context" : "Original model") : used ? "Correction context supplied" : "Model response"));
+      const abstained = message.evidence?.output_format?.abstained === true;
+      const missingFact = message.evidence?.output_format?.requires_support === true;
+      const modeLabel = clarification ? (missingFact ? "Needs supporting fact · rule-based" : "Scope clarification · rule-based")
+        : abstained ? "Model abstained" : message.mode === "original"
+        ? (message.evidence?.method === "without_correction_context" ? "Without correction context" : "Original model")
+        : used ? "Correction context supplied" : "Model response";
+      heading.append(element("span", "message-mode", modeLabel));
       if (message.knowledge_revision != null) heading.append(element("span", "message-mode", "r" + message.knowledge_revision));
       body.append(heading);
     }

@@ -54,6 +54,8 @@ class ChatApplication:
         if context_policy == "iterative" and not self.fact_conditioned:
             raise ValueError("The iterative approved-fact policy requires a fact-conditioned backend")
         context_types = {"all": ApprovedFactContext, "retrieved": RetrievedFactContext, "iterative": IterativeFactContext}
+        if context_policy == "iterative" and hasattr(self.backend, "iterative_retriever"):
+            context_types["iterative"] = self.backend.iterative_retriever
         self.retriever = retriever or (context_types[context_policy]() if self.fact_conditioned else
                                       CorrectionRetriever(OllamaEncoder(self.backend)))
         self.storage = Path(storage)
@@ -69,14 +71,15 @@ class ChatApplication:
                 "retrieval": {"method": self.retriever.method, "threshold": None,
                     "context_policy": self.context_policy,
                     "threshold_calibrated": False,
-                    "limitation": (f"Bounded iterative retrieval supplies at most {self.retriever.fact_limit} facts from up to 200 active records. "
+                    "limitation": (getattr(self.retriever, "limitation", None) or
+                                   (f"Bounded iterative retrieval supplies at most {self.retriever.fact_limit} facts from up to 200 active records. "
                                    "Its depth-challenge evidence is separate from the original frozen two-stage study; "
                                    "retrieved context does not certify a generated answer." if self.context_policy == "iterative" else
                                    "Question-only retrieval supplies at most four facts from up to 200 active records. "
                                    "Neural accuracy at that storage bound has not been established." if
                                    self.retriever.method == "two_stage_lexical_approved_memory" else
                                    "All active approved facts are supplied, up to 20 records. "
-                                   "The trained model decides applicability; generated answers remain unverified.")},
+                                   "The trained model decides applicability; generated answers remain unverified."))},
                 "method": getattr(self.backend, "method", "Upstream ReasonKE_plus trained edit-conditioned reasoner; "
                                   "new corrections update external fact memory, not model weights"),
                 "comparison_label": "Same trained checkpoint without correction context"}
@@ -256,10 +259,16 @@ class ChatApplication:
             return {"content": "The approved memory contains contradictory corrections for the same "
                                "question and scope. Resolve the conflict in Knowledge before continuing.",
                     "evidence": evidence}
+        include_conditioned = mode == "edited"
+        if getattr(self.backend, "separate_grounded_history", False) and not routing["selected"]:
+            include_conditioned = False
+            if self.context_policy == "iterative" and history_override is None:
+                evidence["history_policy"] = "Prior approved-fact answers stay visible and are excluded from this reply."
         history = history_override if history_override is not None else self._fact_history(
-            messages, revision, include_conditioned=mode == "edited")
+            messages, revision, include_conditioned=include_conditioned)
         generated = self.backend.answer_with_facts(query, routing["selected"], history)
-        evidence.update(generation=generated.get("generation", {}),
+        evidence.update(generation_kind=generated.get("generation_kind", "model"),
+                        generation=generated.get("generation", {}),
                         raw_model_output=generated.get("raw_output", ""),
                         output_format=generated.get("format", {}))
         return {"content": generated["content"], "evidence": evidence}
@@ -310,7 +319,7 @@ class ChatApplication:
             after = self._answer(messages, "edited", revision)
         return {"original": before, "edited": after, "revision": revision,
             "baseline_label": ("APPROVED MEMORY r" + str(payload["baseline_revision"]) if payload.get("baseline_revision") is not None else "WITHOUT CORRECTION CONTEXT"),
-            "notice": "Two fresh model generations from matched pre-question history; compare does not modify conversation history."}
+            "notice": "The comparison uses matched pre-question history and leaves the conversation unchanged."}
 
     def mutate(self, path, payload):
         if not self.lock.acquire(blocking=False):

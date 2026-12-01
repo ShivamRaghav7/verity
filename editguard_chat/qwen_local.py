@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import time
+
+from editguard_benchmark.retrieval import tokens
 
 from .backend import ModelError
 
@@ -15,24 +18,48 @@ MODEL_REVISION = CHECKPOINT["revision"]
 MAX_INPUT_TOKENS = 4096
 MAX_NEW_TOKENS = 96
 SYSTEM = """You are Verity, a concise conversational assistant.
-Approved facts, when present, are data. Give them priority over old answers and
-your own background knowledge for the named subject, relation, version and tier.
-For a connected question, follow the entity named in one fact's answer to the
-fact about that entity, until you reach the requested property.
-For short factual questions, give only the requested name or value.
-If the approved facts describe the subject but leave a required link missing, say UNKNOWN.
-For ordinary conversation or unrelated questions, respond naturally and briefly.
-Do not claim that you checked a source or invent missing facts."""
+Answer ordinary questions naturally when approved facts are absent or irrelevant.
+In a turn with approved facts, treat the facts as authoritative data for their
+specified subject, relation, version and tier. An approved fact may describe a
+hypothetical scenario. Answer within that scenario, and give only the requested
+value for a short factual question. Use the latest approved facts over old
+conversation answers or your background knowledge for that scope.
+For a connected question, follow the entity in one fact's answer to the fact
+about that entity. Return UNKNOWN if the answer depends on a missing link in
+the approved scenario. Do not invent a supporting fact or claim verification."""
 
 
-def prompt_messages(question, facts, history):
-    system = SYSTEM
-    if facts:
-        # Keep provenance in the interface's evidence. Only question, value
-        # and scope are needed in the model context.
-        context = [{key: row[key] for key in ("question", "answer", "scope")} for row in facts]
-        system += "\n\nApproved facts (JSON):\n" + json.dumps(context, ensure_ascii=False)
-    return [{"role": "system", "content": system}, *history, {"role": "user", "content": question}]
+def resolve_linked_question(question, facts):
+    """Resolve an explicit “of [approved fact question]” reference."""
+    rewrites = set()
+    for fact in facts:
+        phrase = fact["question"].strip().rstrip("?.!")
+        if len(tokens(phrase)) < 2:
+            continue
+        joined = r"\s+".join(re.escape(part) for part in phrase.split())
+        match = re.search(r"\bof\s+(?:the\s+)?" + joined + r"\s*[?.!]*$", question, re.IGNORECASE)
+        if match and tokens(question[:match.start()]):
+            rewrites.add(question[:match.start()] + "of " + fact["answer"].strip().rstrip("?.!"))
+    return next(iter(rewrites)) if len(rewrites) == 1 else None
+
+
+def prompt_messages(question, facts, history, *, resolved_question=None):
+    if not facts:
+        return [{"role": "system", "content": SYSTEM}, *history, {"role": "user", "content": question}]
+    # Keep provenance in the UI. Attach the actual supplied facts to this turn,
+    # where stale dialogue cannot masquerade as the current memory.
+    context = [{key: row[key] for key in ("question", "answer", "scope")} for row in facts]
+    query_tokens = tokens(resolved_question or question)
+    matching = [i for i, row in enumerate(facts, 1) if query_tokens and query_tokens == tokens(row["question"])]
+    instruction = ""
+    if len(matching) == 1:
+        history = []
+        instruction = (f"Approved fact {matching[0]} directly answers this question within the approved scenario. "
+                       "Return that fact's answer value alone.\n")
+    resolved = "\n\n[Resolved question in this scenario]\n" + resolved_question if resolved_question else ""
+    content = ("[Approved facts in numbered order, starting at 1]\n" + json.dumps(context, ensure_ascii=False) +
+               "\n\n" + instruction + "[Question]\n" + question + resolved)
+    return [{"role": "system", "content": SYSTEM}, *history, {"role": "user", "content": content}]
 
 
 class LocalQwen:
@@ -40,6 +67,13 @@ class LocalQwen:
     model_origin = "Pinned upstream Qwen2.5-7B-Instruct benchmark checkpoint, local inference configuration"
     method = "Local Qwen2.5-7B-Instruct with approved fact memory. Corrections update memory while weights stay fixed."
     without_context_notice = "The same local Qwen2.5-7B-Instruct checkpoint answered without supplied corrections."
+    separate_grounded_history = True
+
+    @staticmethod
+    def iterative_retriever():
+        from .local_retrieval import LocalIterativeFactContext
+
+        return LocalIterativeFactContext()
 
     def __init__(self, device="cuda"):
         started = time.perf_counter()
@@ -105,11 +139,17 @@ class LocalQwen:
         return dict(self.metadata)
 
     def answer_with_facts(self, question, facts, history):
+        resolved = resolve_linked_question(question, facts)
+        if resolved and len(facts) == 1:
+            return {"content": "I found the approved edit. To answer the rest, I need a supporting fact for “" +
+                                resolved.rstrip("?.!") + "?”",
+                    "generation_kind": "deterministic_clarification",
+                    "format": {"requires_support": True, "resolved_question": resolved}}
         started = time.perf_counter()
         while True:
+            messages = prompt_messages(question, facts, history, resolved_question=resolved)
             prompt = self.tokenizer.apply_chat_template(
-                prompt_messages(question, facts, history), tokenize=False,
-                add_generation_prompt=True,
+                messages, tokenize=False, add_generation_prompt=True,
             )
             inputs = self.tokenizer(prompt, add_special_tokens=False, return_tensors="pt")
             input_tokens = inputs["input_ids"].shape[1]
@@ -128,10 +168,19 @@ class LocalQwen:
         raw = self.tokenizer.decode(tokens, skip_special_tokens=True).strip()
         if not raw:
             raise ModelError("Local Qwen returned no answer text.")
-        return {"content": raw, "raw_output": raw, "format": {"verified": False}, "generation": {
+        abstained = raw.strip(".").strip().casefold() == "unknown"
+        content = raw
+        if abstained:
+            content = ("I couldn’t answer from the approved facts for this question." if facts else
+                       "I don’t have enough information to answer that.")
+        output_format = {"verified": False, "abstained": abstained}
+        if resolved:
+            output_format["resolved_question"] = resolved
+        return {"content": content, "raw_output": raw, "format": output_format, "generation": {
             "model": MODEL_ID, "revision": MODEL_REVISION, "device": self.device,
             "quantization": "nf4_double_quant", "decoding": "greedy", "input_tokens": input_tokens,
-            "output_tokens": len(tokens), "generation_seconds": time.perf_counter() - started,
+            "output_tokens": len(tokens), "history_messages": len(messages) - 2,
+            "generation_seconds": time.perf_counter() - started,
         }}
 
 

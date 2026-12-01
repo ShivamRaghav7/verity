@@ -29,9 +29,13 @@ For an unaffected question, ask which team owns the gateway in **release 1**. It
 
 The fictional entities and corrections are demonstration inputs. Generated answers and retrieved facts remain inspectable in the site.
 
+The laptop selector requires a lexical question match before supplying approved memory. Greetings and unrelated questions can use Qwen without that memory. For an explicit linked question with only the first fact available, Verity can identify the supporting question it needs and ask for it. The interface labels this as a rule-based clarification. Supported answers still come from Qwen.
+
 ## Rehearsal check
 
 On December 1, 2026, all eight factual outputs in the local check matched their expected values, and an additional ordinary-chat request produced a response. The conflict left revision 9 unchanged, historical comparison read revisions 9 and 10, and rollback restored the original nine facts at revision 11.
+
+The corrected laptop setup also passed a replay of the reported failure on a copy of the user's workspace. The hypothetical correction applied to direct and paraphrased questions, a Pakistan question answered from Qwen without the India correction, and two incomplete linked questions requested their missing facts. Adding a fictional supporting fact let Qwen answer the completed two-hop question. These checks use the serving setup, separate from the frozen benchmark.
 
 To repeat the check, launch with a fresh workspace and run the following in a second PowerShell window. The check adds facts and chats to that workspace, so use a separate launch for the panel.
 
