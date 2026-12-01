@@ -14,6 +14,7 @@ import secrets
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
+import webbrowser
 
 from .backend import ModelError, OllamaClient, OllamaEncoder
 from .reasonke_backend import ApprovedFactContext, RetrievedFactContext, IterativeFactContext, ReasonKEClient
@@ -51,7 +52,7 @@ class ChatApplication:
         self.fact_conditioned = callable(getattr(self.backend, "answer_with_facts", None))
         self.context_policy = context_policy
         if context_policy == "iterative" and not self.fact_conditioned:
-            raise ValueError("The iterative approved-fact policy requires a fact-conditioned ReasonKE backend")
+            raise ValueError("The iterative approved-fact policy requires a fact-conditioned backend")
         context_types = {"all": ApprovedFactContext, "retrieved": RetrievedFactContext, "iterative": IterativeFactContext}
         self.retriever = retriever or (context_types[context_policy]() if self.fact_conditioned else
                                       CorrectionRetriever(OllamaEncoder(self.backend)))
@@ -76,8 +77,8 @@ class ChatApplication:
                                    self.retriever.method == "two_stage_lexical_approved_memory" else
                                    "All active approved facts are supplied, up to 20 records. "
                                    "The trained model decides applicability; generated answers remain unverified.")},
-                "method": "Upstream ReasonKE_plus trained edit-conditioned reasoner; "
-                          "new corrections update external fact memory, not model weights",
+                "method": getattr(self.backend, "method", "Upstream ReasonKE_plus trained edit-conditioned reasoner; "
+                                  "new corrections update external fact memory, not model weights"),
                 "comparison_label": "Same trained checkpoint without correction context"}
         return {"model": self.backend.status(), "token": self.token,
             "revision": self.store.get_revision(), "busy": self.lock.locked(),
@@ -233,8 +234,9 @@ class ChatApplication:
         routing = self.retriever.rank(query, self.store.list_corrections() if facts_override is None else facts_override) if mode == "edited" else {
             "accepted": False, "selected": [], "candidates": [], "method": "without_correction_context",
             "reason": "original_model_requested", "score_is_probability": False,
-            "notice": "The same trained ReasonKE_plus checkpoint answered without supplied corrections. "
-                      "This is not the untouched foundation model."}
+            "notice": getattr(self.backend, "without_context_notice",
+                              "The same trained ReasonKE_plus checkpoint answered without supplied corrections. "
+                              "This is not the untouched foundation model.")}
         evidence = {**routing, "corrections": routing["selected"], "mode": mode,
             "knowledge_revision": revision, "retrieval_query": query,
             "generation_kind": "model", "weights_changed": False,
@@ -243,7 +245,8 @@ class ChatApplication:
                                "generations; full history remains visible." if history_override is not None else
                                "Normal edited chat retains complete current-revision pairs. Without-context mode "
                                "excludes correction-conditioned pairs. Prior revisions remain visible but are not supplied."),
-            "model_origin": "Author-released trained ReasonKE_plus checkpoint; not trained by this project"}
+            "model_origin": getattr(self.backend, "model_origin",
+                                    "Author-released trained ReasonKE_plus checkpoint; not trained by this project")}
         if self.context_policy == "iterative":
             evidence["history_policy"] = evidence["context_policy"]
             evidence["context_policy"] = "iterative" if mode == "edited" else "without_correction_context"
@@ -282,7 +285,7 @@ class ChatApplication:
 
     def compare(self, payload):
         if payload.get("baseline_revision") is not None and not self.fact_conditioned:
-            raise StoreError("Historical approved-memory comparison is available with the ReasonKE backend")
+            raise StoreError("Historical approved-memory comparison requires a fact-conditioned backend")
         chat_id = required(payload.get("chat_id"), "chat_id", 64)
         message_id = required(payload.get("message_id"), "message_id", 64)
         history = self.store.list_messages(chat_id)
@@ -535,20 +538,32 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8004)
     parser.add_argument("--storage", type=Path, default=ROOT / "runtime/chat")
     parser.add_argument("--model", default="qwen3-vl:2b-instruct")
-    parser.add_argument("--backend", choices=("ollama", "reasonke"), default="ollama")
-    parser.add_argument("--context-policy", choices=("all", "retrieved", "iterative"), default="retrieved", help="ReasonKE approved-memory policy; retrieved preserves the original study, iterative is the separate bounded depth policy")
+    parser.add_argument("--backend", choices=("ollama", "reasonke", "qwen-local"), default="ollama")
+    parser.add_argument("--context-policy", choices=("all", "retrieved", "iterative"), default="retrieved", help="Approved-memory policy; retrieved preserves the original study, iterative is the separate bounded depth policy")
     parser.add_argument("--trusted-origin", help="Exact HTTPS Colab proxy origin; local-only access remains the default")
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda", help="Compute device for qwen-local")
+    parser.add_argument("--open-browser", action="store_true", help="Open the site after the model and HTTP server are ready")
     args = parser.parse_args(argv)
     if not 1024 <= args.port <= 65535:
         parser.error("Choose a port between 1024 and 65535")
     try:
-        backend = ReasonKEClient() if args.backend == "reasonke" else OllamaClient(args.model)
+        if args.backend == "qwen-local":
+            from .qwen_local import MODEL_ID as QWEN_MODEL_ID, LocalQwen
+            print(f"Loading {QWEN_MODEL_ID} from local files on {args.device.upper()}...", flush=True)
+            backend = LocalQwen(args.device)
+        elif args.backend == "reasonke":
+            backend = ReasonKEClient()
+        else:
+            backend = OllamaClient(args.model)
         app = ChatApplication(args.storage, backend=backend, trusted_origin=args.trusted_origin, context_policy=args.context_policy)
-    except ValueError as exc:
+    except (ModelError, ValueError) as exc:
         parser.error(str(exc))
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(app))
-    print(f"EditGuard Chat: http://127.0.0.1:{args.port} ({args.backend} backend)", flush=True)
+    url = f"http://127.0.0.1:{args.port}/"
+    print(f"Verity: {url} ({args.backend} backend)", flush=True)
     try:
+        if args.open_browser:
+            webbrowser.open(url)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
