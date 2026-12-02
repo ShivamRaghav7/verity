@@ -2,6 +2,7 @@ param(
     [ValidateRange(1024, 65535)][int]$Port = 8016,
     [string]$Storage,
     [switch]$NoBrowser,
+    [switch]$NoCache,
     [switch]$Setup
 )
 $ErrorActionPreference = 'Stop'
@@ -32,7 +33,7 @@ $existingDemo = $null
 try { $existingDemo = Invoke-RestMethod ($demoUrl + 'api/status') -TimeoutSec 2 } catch { }
 if ($existingDemo) {
     $modelManifest = Get-Content -Raw -LiteralPath (Join-Path $projectPath 'configs\reasonke-model.json') | ConvertFrom-Json
-    if ($Storage -or -not $existingDemo.model.ready -or $existingDemo.model.name -ne $modelManifest.model_id -or
+    if ($Storage -or $NoCache -or -not $existingDemo.model.ready -or $existingDemo.model.name -ne $modelManifest.model_id -or
         $existingDemo.model.revision -ne $modelManifest.revision -or $existingDemo.retrieval.context_policy -ne 'iterative') {
         throw "Port $Port is already serving another Verity session. Stop that session or use -Port."
     }
@@ -52,6 +53,7 @@ if (-not $Storage) {
 
 $serverArgs = @('-m', 'editguard_reasonke.laptop', '--port', $Port, '--storage', $Storage)
 if (-not $NoBrowser) { $serverArgs += '--open-browser' }
+if ($NoCache) { $serverArgs += '--no-cache' }
 Write-Host "Workspace: $Storage"
 Write-Host "Keep this window open during the demo. Press Ctrl+C to stop Verity."
 $previousOffline = $env:HF_HUB_OFFLINE

@@ -10,15 +10,26 @@ import secrets
 import threading
 import time
 
-from .runtime import MODEL_ID, MODEL_REVISION, ReasonKERuntime, RuntimeErrorBase
+from .completion_cache import CompletionCache
+from .runtime import MODEL_ID, MODEL_REVISION, ReasonKERuntime, RuntimeErrorBase, validate_request
 from .server import make_server
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "configs/reasonke-model.json"
+CUDA_MARGIN_BYTES = 96 * 1024**2
 
 
 class LaptopReasonKE(ReasonKERuntime):
-    """Keep the Colab generation path and place the FP16 output head in RAM."""
+    """Keep the Colab generation path with memory-aware FP16 projection."""
+
+    def __init__(self, manifest_path, *, prefer_cuda_head=True, reuse_completions=True):
+        super().__init__(manifest_path)
+        self._prefer_cuda_head = prefer_cuda_head
+        self._cache_capacity = 64 if reuse_completions else 0
+        self._completion_cache = CompletionCache(self._cache_capacity)
+        self._request_lock = threading.Lock()
+        self._projection_device = "cpu"
+        self._embedding_device = "cuda"
 
     def load(self):
         if self.model is not None:
@@ -44,24 +55,33 @@ class LaptopReasonKE(ReasonKERuntime):
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_id, **pinned)
         if not self.tokenizer.chat_template:
             raise RuntimeErrorBase("The pinned checkpoint is missing its chat template.", 503)
+        # Exchange the two similarly sized, unquantized FP16 tables. Staging
+        # sparse input lookups moves far less data than projecting the full
+        # vocabulary on the CPU for every decoding step.
+        placement = {"model.embed_tokens": "cpu", "model.layers": 0, "model.norm": 0,
+                     "model.rotary_emb": 0, "lm_head": 0} if self._prefer_cuda_head else {"model": 0, "lm_head": "cpu"}
         model = AutoModelForCausalLM.from_pretrained(
             self.model_id, **pinned, use_safetensors=True, quantization_config=quantization,
-            dtype=torch.float16, device_map={"model": 0, "lm_head": "cpu"},
+            dtype=torch.float16, device_map=placement,
             attn_implementation="sdpa",
         ).eval()
         if model.config._commit_hash != self.model_revision:
             raise RuntimeErrorBase("The loaded checkpoint does not match the pinned ReasonKE revision.", 503)
+        if model.get_output_embeddings().weight.dtype != torch.float16:
+            raise RuntimeErrorBase("The output projection must retain its FP16 weights.", 503)
 
-        # Accelerate normally copies an offloaded module's weights to CUDA on
-        # each call. Execute the unchanged FP16 projection in system RAM and
-        # transfer only the activation and logits at each decoding step.
-        head = model.get_output_embeddings()
-        remove_hook_from_module(head)
-        if head.weight.device.type != "cpu" or head.weight.dtype != torch.float16:
-            raise RuntimeErrorBase("The laptop output projection must be resident in CPU memory in FP16.", 503)
-        add_hook_to_module(head, AlignDevicesHook(execution_device="cpu", io_same_device=True))
-
+        # Keep the offloaded table in RAM during generation. Accelerate's
+        # default offload would copy the whole table to CUDA every step.
+        cpu_table = model.get_input_embeddings() if self._prefer_cuda_head else model.get_output_embeddings()
+        remove_hook_from_module(cpu_table)
+        if cpu_table.weight.device.type != "cpu" or cpu_table.weight.dtype != torch.float16:
+            raise RuntimeErrorBase("The offloaded table must be resident in CPU memory in FP16.", 503)
+        add_hook_to_module(cpu_table, AlignDevicesHook(execution_device="cpu", io_same_device=True))
+        if self._prefer_cuda_head:
+            self._projection_device = "cuda"
+            self._embedding_device = "cpu"
         torch.cuda.empty_cache()
+
         torch.cuda.synchronize(0)
         self.model = model
         self.load_seconds = time.perf_counter() - started
@@ -72,9 +92,69 @@ class LaptopReasonKE(ReasonKERuntime):
             "load_peak_reserved_bytes": torch.cuda.max_memory_reserved(0), "torch": torch.__version__,
             "cuda": torch.version.cuda, "python": platform.python_version(),
             "packages": {name: importlib.metadata.version(name) for name in ("transformers", "accelerate", "bitsandbytes")},
-            "device_placement": "CUDA decoder and embeddings, CPU FP16 output projection",
+            "device_placement": self._placement_description(),
+            "completion_cache_capacity": self._cache_capacity,
             "cpu_threads": torch.get_num_threads(),
         }
+
+    def _placement_description(self):
+        return (f"CUDA decoder, {self._embedding_device.upper()} FP16 token embeddings, "
+                f"{self._projection_device.upper()} FP16 output projection")
+
+    def _use_cpu_head(self):
+        from accelerate.hooks import AlignDevicesHook, add_hook_to_module, remove_hook_from_module
+
+        head = self.model.get_output_embeddings()
+        remove_hook_from_module(head)
+        head.to("cpu")
+        add_hook_to_module(head, AlignDevicesHook(execution_device="cpu", io_same_device=True))
+        self.model.hf_device_map["lm_head"] = "cpu"
+        self._projection_device = "cpu"
+        self.hardware["device_placement"] = self._placement_description()
+        self.torch.cuda.empty_cache()
+
+    def _request_fits_cuda(self, request):
+        prompt = self.tokenizer.apply_chat_template(
+            self.build_messages(request), tokenize=False, add_generation_prompt=True
+        )
+        input_count = len(self.tokenizer(prompt, add_special_tokens=False)["input_ids"])
+        if input_count > self.manifest["max_input_tokens"]:
+            raise RuntimeErrorBase("Context exceeds the fixed token budget; reduce history or facts", 413)
+        config = self.model.config
+        head_size = config.hidden_size // config.num_attention_heads
+        # Two FP16 tensors (key and value) per layer and KV head.
+        kv_bytes = (4 * config.num_hidden_layers * config.num_key_value_heads * head_size *
+                    (input_count + request["max_new_tokens"]))
+        cuda = self.torch.cuda
+        idle_allocator = max(0, cuda.memory_reserved(0) - cuda.memory_allocated(0))
+        return cuda.mem_get_info(0)[0] + idle_allocator >= kv_bytes + CUDA_MARGIN_BYTES
+
+    def generate(self, payload):
+        request = validate_request(payload, self.manifest["max_new_tokens"])
+        if not self._request_lock.acquire(blocking=False):
+            raise RuntimeErrorBase("The model is busy; retry after the current request", 409)
+        try:
+            cached = self._completion_cache.get(request, self._placement_description())
+            if cached is not None:
+                return cached
+            if self._projection_device == "cuda" and not self._request_fits_cuda(request):
+                self._use_cpu_head()
+            try:
+                output = super().generate(request)
+            except RuntimeErrorBase as exc:
+                if self._projection_device != "cuda" or not isinstance(exc.__cause__, self.torch.cuda.OutOfMemoryError):
+                    raise
+                output = None
+            if output is None:
+                # Retry the exact same input with the same weights after a
+                # memory allocation failure. Answer contents cannot trigger a retry.
+                self._use_cpu_head()
+                output = super().generate(request)
+            output["generation"].update(cache_hit=False, output_projection_device=self._projection_device)
+            self._completion_cache.store(request, self._placement_description(), output)
+            return output
+        finally:
+            self._request_lock.release()
 
 
 def main(argv=None):
@@ -83,6 +163,7 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8016)
     parser.add_argument("--storage", type=Path, default=ROOT / "runtime/verity-reasonke")
     parser.add_argument("--open-browser", action="store_true")
+    parser.add_argument("--no-cache", action="store_true", help="Generate every response for a fresh timing run")
     args = parser.parse_args(argv)
     if args.download:
         from huggingface_hub import snapshot_download
@@ -97,7 +178,7 @@ def main(argv=None):
 
     from editguard_chat.server import main as serve_website
 
-    runtime = LaptopReasonKE(MANIFEST)
+    runtime = LaptopReasonKE(MANIFEST, reuse_completions=not args.no_cache)
     print(f"Loading {MODEL_ID} from local files on your NVIDIA GPU...", flush=True)
     runtime.load()
     token = secrets.token_urlsafe(32)

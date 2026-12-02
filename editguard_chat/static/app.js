@@ -109,6 +109,9 @@ function setBusy(busy, label = "Generating an answer…") {
   $("new-chat").disabled = busy;
   $("mobile-new-chat").disabled = busy;
   $("mobile-chat-select").disabled = busy || !state.chats.length;
+  $("rerun-comparison").disabled = busy;
+  $("compare-baseline-mode").disabled = busy;
+  $("compare-baseline-revision").disabled = busy || $("compare-baseline-mode").value !== "revision";
   document.querySelectorAll(".message-actions button").forEach(button => { button.disabled = busy; });
   if (busy) scrollToEnd();
 }
@@ -166,6 +169,12 @@ function evidenceRows(evidence) {
   return evidence.corrections || evidence.matches || evidence.retrieved || evidence.sources || [];
 }
 
+function completionLabel(evidence) {
+  if (evidence?.generation?.cache_hit === true) return "Reused completion · identical question, facts, history and token budget";
+  if (evidence?.generation?.cache_hit === false) return "Fresh model generation";
+  return "";
+}
+
 function evidenceNode(evidence) {
   const wrap = element("div", "evidence-list");
   for (const match of evidenceRows(evidence)) {
@@ -220,7 +229,11 @@ function renderMessages() {
     }
     if (message.image_url) { const image = element("img", "message-image"); image.src = message.image_url; image.alt = "Image attached to this message"; body.append(image); }
     body.append(element("div", "message-text", message.content || "[No answer generated]"));
-    if (!user) body.append(evidenceNode(message.evidence));
+    if (!user) {
+      const completion = completionLabel(message.evidence);
+      if (completion) body.append(element("p", "routing-note", completion));
+      body.append(evidenceNode(message.evidence));
+    }
     const date = dateLabel(message.created_at);
     if (date) body.append(element("div", "message-time", date));
     if (!user) {
@@ -290,22 +303,36 @@ async function sendMessage(event) {
   finally { setBusy(false); $("chat-input").focus(); }
 }
 
-async function compare(question) {
+async function compare(question, {run = false} = {}) {
   if (state.busy) return;
   state.compareQuestion = question;
   clearError();
+  const cacheCapacity = state.status?.model?.hardware?.completion_cache_capacity;
+  const configureFirst = typeof cacheCapacity === "number" && cacheCapacity > 0 && !run;
+  if (configureFirst) {
+    $("compare-baseline-mode").value = state.revision > 0 ? "revision" : "without";
+    $("compare-baseline-revision").value = Math.max(0, state.revision - 1);
+    $("compare-baseline-revision").disabled = state.revision <= 0;
+  }
   const historical = $("compare-baseline-mode").value === "revision";
   const baseline = Number($("compare-baseline-revision").value);
   if (historical && (!Number.isInteger(baseline) || baseline < 0 || baseline > state.revision)) throw new Error("Choose an existing integer knowledge revision.");
   $("compare-baseline-revision").max = state.revision;
   $("comparison-model-label").textContent = historical ? "APPROVED MEMORY r" + baseline : "WITHOUT CORRECTION CONTEXT";
   $("compare-question").textContent = question.content;
-  $("compare-original").textContent = historical ? "Generating with approved memory at revision " + baseline + "…" : "Generating without correction context…";
-  $("compare-edited").textContent = "Generating with current approved knowledge…";
+  $("compare-original").textContent = historical ? "Preparing the response with approved memory at revision " + baseline + "…" : "Preparing the response without correction context…";
+  $("compare-edited").textContent = "Preparing the response with current approved knowledge…";
+  $("compare-original-generation").textContent = "";
+  $("compare-edited-generation").textContent = "";
   $("compare-evidence").replaceChildren();
   $("compare-revision").textContent = "Knowledge r" + state.revision;
   if (!$("compare-dialog").open) $("compare-dialog").showModal();
-  setBusy(true, "Generating the comparison…");
+  if (configureFirst) {
+    $("compare-original").textContent = "Choose the reference knowledge state, then select Run comparison.";
+    $("compare-edited").textContent = "The current-knowledge response will appear alongside the reference.";
+    return;
+  }
+  setBusy(true, "Preparing the comparison from matched history…");
   try {
     const payload = {chat_id: state.chatId, message_id: question.id};
     if (historical) payload.baseline_revision = baseline;
@@ -313,6 +340,8 @@ async function compare(question) {
     $("comparison-model-label").textContent = result.baseline_label || "WITHOUT CORRECTION CONTEXT";
     $("compare-original").textContent = result.original?.content || result.original?.answer || "[No answer generated]";
     $("compare-edited").textContent = result.edited?.content || result.edited?.answer || "[No answer generated]";
+    $("compare-original-generation").textContent = completionLabel(result.original?.evidence);
+    $("compare-edited-generation").textContent = completionLabel(result.edited?.evidence);
     $("compare-revision").textContent = "Knowledge r" + (result.revision ?? state.revision);
     $("compare-evidence").append(evidenceNode(result.edited?.evidence));
   } catch (error) {
@@ -777,7 +806,7 @@ $("compare-baseline-mode").addEventListener("change", event => {
   $("compare-baseline-revision").max = state.revision;
   if (historical) $("compare-baseline-revision").value = Math.max(0, state.revision - 1);
 });
-$("rerun-comparison").addEventListener("click", () => { if (state.compareQuestion) compare(state.compareQuestion).catch(showError); });
+$("rerun-comparison").addEventListener("click", () => { if (state.compareQuestion) compare(state.compareQuestion, {run: true}).catch(showError); });
 $("compare-dialog").addEventListener("click", event => { if (event.target === $("compare-dialog")) { const bounds = $("compare-dialog").getBoundingClientRect(); if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) $("compare-dialog").close(); } });
 window.addEventListener("hashchange", () => showView(location.hash.slice(1)));
 document.addEventListener("keydown", event => { if (event.key.toLowerCase() === "n" && !event.ctrlKey && !event.metaKey && !event.altKey && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName) && !$("compare-dialog").open && !state.busy) { event.preventDefault(); createChat().catch(showError); } });
