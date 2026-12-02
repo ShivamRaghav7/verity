@@ -1,6 +1,6 @@
 # Verity on a Windows laptop
 
-The local website uses the same **Qwen2.5-7B-Instruct** checkpoint as the benchmark, revision `a09a35458c702b33eeacc393d103063234e8bc28`. It reads the pinned [benchmark model configuration](../configs/instruction-model.json) and loads cached weights. The CUDA demo uses NF4 double quantization and FP16 computation, with the input embedding and output projection tables staged from system RAM. Laptop timing and the walkthrough are separate from the published T4 benchmark. [Official pinned checkpoint](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/a09a35458c702b33eeacc393d103063234e8bc28)
+The local website uses the same **ReasonKE++** checkpoint as the Colab demo, `YukinoKaren/ReasonKE_plus` at revision `ceaedc2ae7c8fed6257953587d991ce550db6106`. It reads the [model configuration](../configs/reasonke-model.json) and loads cached weights. It uses the same approved-memory selector, prompt, response extraction, NF4 double quantization, FP16 computation, greedy decoding, and 4,096-input and 512-new-token limits. The laptop runs the decoder and embeddings on the NVIDIA GPU and the FP16 output projection in system RAM. [Pinned checkpoint](https://huggingface.co/YukinoKaren/ReasonKE_plus/tree/ceaedc2ae7c8fed6257953587d991ce550db6106)
 
 ## Start the site
 
@@ -10,11 +10,11 @@ Run this command from the repository folder in PowerShell.
 .\scripts\run-verity-local.ps1
 ```
 
-Keep the PowerShell window open. The launcher opens `http://127.0.0.1:8016/` after loading the model. Each launch opens a fresh demo workspace to make rehearsal repeatable. The terminal prints its location. Pass `-Storage "path-to-previous-workspace"` to resume a saved workspace. Press Ctrl+C to stop the site.
+Keep the PowerShell window open. The launcher opens `http://127.0.0.1:8016/` after loading the model. If the same ReasonKE site is already ready, the launcher opens that session. Otherwise, it starts a fresh demo workspace and prints its location. Pass `-Storage "path-to-previous-workspace"` to resume a saved workspace. Press Ctrl+C in the serving terminal to stop the site.
 
-On a laptop where the model is missing, run `.\scripts\run-verity-local.ps1 -Setup` once while online. Setup needs the project's CUDA-enabled `.venv-ml` and downloads approximately 15.2 GB. Once it completes, the normal launch runs offline. If the GPU is unavailable, `-Cpu` selects the same checkpoint on the CPU. Rehearse that mode separately before presenting.
+On a laptop where the model is missing, run `.\scripts\run-verity-local.ps1 -Setup` once while online. Setup needs the project's CUDA-enabled `.venv-ml` and downloads approximately 15.2 GB. Once it completes, the normal launch runs offline. Enable the NVIDIA GPU if the laptop is in a power mode that makes it unavailable.
 
-On the tested RTX 4050, loading the cached model took 63 seconds. The first factual reply took 17 seconds, the remaining factual generations took about 3–6 seconds each, and the two-answer historical comparison took 5.8 seconds. The longer ordinary-chat reply took 41 seconds. Start the site before presenting and send a short warm-up question before opening a fresh chat.
+Start the site before presenting and send a short warm-up question before opening a fresh chat. Historical comparison runs both sides separately.
 
 ## Walk through a correction
 
@@ -29,16 +29,12 @@ For an unaffected question, ask which team owns the gateway in **release 1**. It
 
 The fictional entities and corrections are demonstration inputs. Generated answers and retrieved facts remain inspectable in the site.
 
-The laptop selector requires a lexical question match before supplying approved memory. Greetings and unrelated questions can use Qwen without that memory. For an explicit linked question with only the first fact available, Verity can identify the supporting question it needs and ask for it. The interface labels this as a rule-based clarification. Supported answers still come from Qwen.
-
 ## Rehearsal check
 
-On December 1, 2026, all eight factual outputs in the local check matched their expected values, and an additional ordinary-chat request produced a response. The conflict left revision 9 unchanged, historical comparison read revisions 9 and 10, and rollback restored the original nine facts at revision 11.
+On December 2, 2026, the RTX 4050 run matched all 14 expected answers on the fictional Kaveri handbook. All 12 consistency checks passed, including rejection of a conflicting approval, isolation of the historical comparison, and atomic rollback to the initial facts. The 12 single-answer website requests had a median of 34.2 seconds (17.5–61.9 seconds). The one two-answer historical comparison took 131.4 seconds. These are laptop rehearsal timings for this workflow.
 
-The corrected laptop setup also passed a replay of the reported failure on a copy of the user's workspace. The hypothetical correction applied to direct and paraphrased questions, a Pakistan question answered from Qwen without the India correction, and two incomplete linked questions requested their missing facts. Adding a fictional supporting fact let Qwen answer the completed two-hop question. These checks use the serving setup, separate from the frozen benchmark.
-
-To repeat the check, launch with a fresh workspace and run the following in a second PowerShell window. The check adds facts and chats to that workspace, so use a separate launch for the panel.
+To run the finite 14-generation ReasonKE rehearsal, launch with a fresh workspace and run the following in a second PowerShell window. The check adds facts and chats to its workspace, so use a separate launch for the panel. Inspect the receipt's outcome counts and consistency checks. The rehearsal uses a single fictional handbook and is separate from the held-out benchmark.
 
 ```powershell
-.\.venv-chat\Scripts\python.exe -m scripts.verify_local_qwen_demo --output runtime/local-rehearsal.json --conversation
+.\.venv-chat\Scripts\python.exe -m scripts.verify_india_http --base-url http://127.0.0.1:8016 --output "$env:LOCALAPPDATA\Verity\reasonke-rehearsal.json"
 ```

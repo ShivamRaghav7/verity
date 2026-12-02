@@ -115,9 +115,9 @@ and [the frozen protocol](reports/reasonke/operations-final/protocol.json).
 The [earlier journey proposal](docs/PROJECT_JOURNEY_AND_FINISH_PLAN.md) remains a
 dated planning record; current implementation and measured evidence are linked above.
 
-The Colab text-editing demo uses the author's trained **ReasonKE_plus** checkpoint.
-For an offline Windows walkthrough using the exact **Qwen2.5-7B-Instruct**
-benchmark checkpoint, see the [local demo guide](docs/VERITY_LOCAL_DEMO.md).
+The text-editing demo uses the author's trained **ReasonKE_plus** checkpoint.
+For the offline Windows deployment of the same pinned checkpoint, see the
+[local demo guide](docs/VERITY_LOCAL_DEMO.md).
 Use [the India chat launcher](https://colab.research.google.com/github/ShivamRaghav7/verity/blob/9893475495ea7a85a85237132f1501fac9505a18/notebooks/07_india_chat.ipynb) for the new handbook
 and iterative selector, or [the depth challenge launcher](https://colab.research.google.com/github/ShivamRaghav7/verity/blob/fb0278512c47395032545338dad2db780356007f/notebooks/06_depth_challenge.ipynb)
 for a separate staged experiment. The India chat pins released application source
